@@ -18,13 +18,23 @@ impl Drop for Handle {
 
 /// GET `https://{host}{path}`，回傳 (HTTP 狀態碼, 內容)。
 pub fn get(host: &str, path: &str, headers: &[(&str, &str)]) -> Result<(u32, String), String> {
-    let (status, bytes, _) = request_raw("GET", host, path, headers, None, 20_000, 4 << 20, true)?;
+    let (status, bytes, _, _) = request_raw("GET", host, path, headers, None, 20_000, 4 << 20, true, false)?;
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+/// GET `https://{host}{path}`（不自動跟隨重新導向），回傳 (HTTP 狀態碼, 內容, 所有 Set-Cookie 標頭)。
+pub fn get_with_cookies(
+    host: &str,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> Result<(u32, String, Vec<String>), String> {
+    let (status, bytes, _, set_cookies) = request_raw("GET", host, path, headers, None, 20_000, 4 << 20, false, true)?;
+    Ok((status, String::from_utf8_lossy(&bytes).into_owned(), set_cookies))
 }
 
 /// POST JSON。`timeout_ms` 是每個階段（連線、送出、接收）的上限。
 pub fn post_json(host: &str, path: &str, body: &str, timeout_ms: i32) -> Result<(u32, String), String> {
-    let (status, bytes, _) = request_raw(
+    let (status, bytes, _, _) = request_raw(
         "POST",
         host,
         path,
@@ -33,6 +43,7 @@ pub fn post_json(host: &str, path: &str, body: &str, timeout_ms: i32) -> Result<
         timeout_ms,
         4 << 20,
         true,
+        false,
     )?;
     Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
 }
@@ -63,7 +74,7 @@ pub fn download_https(
         if !allowed_host(host) {
             return Err(format!("拒絕連線到非預期的主機：{host}"));
         }
-        let (status, bytes, location) = request_raw(
+        let (status, bytes, location, _) = request_raw(
             "GET",
             host,
             path,
@@ -71,6 +82,7 @@ pub fn download_https(
             None,
             timeout_ms,
             max_bytes,
+            false,
             false,
         )?;
         match status {
@@ -94,7 +106,8 @@ fn request_raw(
     timeout_ms: i32,
     max_bytes: usize,
     follow_redirects: bool,
-) -> Result<(u32, Vec<u8>, Option<String>), String> {
+    collect_cookies: bool,
+) -> Result<(u32, Vec<u8>, Option<String>, Vec<String>), String> {
     unsafe {
         let session = Handle(WinHttpOpen(
             wide(concat!("ai-quota-bar/", env!("CARGO_PKG_VERSION"))).as_ptr(),
@@ -153,6 +166,42 @@ fn request_raw(
             &mut len,
             null_mut(),
         );
+        let mut set_cookies = Vec::new();
+        if collect_cookies {
+            let mut index: u32 = 0;
+            for _ in 0..64 {
+                let mut sc_len: u32 = 0;
+                let mut probe_idx = index;
+                WinHttpQueryHeaders(
+                    req.0,
+                    WINHTTP_QUERY_SET_COOKIE,
+                    null(),
+                    null_mut(),
+                    &mut sc_len,
+                    &mut probe_idx,
+                );
+                if windows_sys::Win32::Foundation::GetLastError()
+                    != windows_sys::Win32::Foundation::ERROR_INSUFFICIENT_BUFFER
+                    || sc_len < 2
+                {
+                    break;
+                }
+                let mut sc_buf = vec![0u16; (sc_len as usize + 1) / 2];
+                if WinHttpQueryHeaders(
+                    req.0,
+                    WINHTTP_QUERY_SET_COOKIE,
+                    null(),
+                    sc_buf.as_mut_ptr() as *mut _,
+                    &mut sc_len,
+                    &mut index,
+                ) == 0
+                {
+                    break;
+                }
+                let end = sc_buf.iter().position(|&c| c == 0).unwrap_or(sc_buf.len());
+                set_cookies.push(String::from_utf16_lossy(&sc_buf[..end]));
+            }
+        }
         let mut location = None;
         if !follow_redirects && matches!(status, 301 | 302 | 303 | 307 | 308) {
             let mut loc_len = 0u32;
@@ -172,7 +221,7 @@ fn request_raw(
                     location = Some(String::from_utf16_lossy(&loc_buf[..end]));
                 }
             }
-            return Ok((status, Vec::new(), location));
+            return Ok((status, Vec::new(), location, set_cookies));
         }
         let mut body = Vec::new();
         loop {
@@ -191,7 +240,7 @@ fn request_raw(
             }
             body.truncate(start + read as usize);
         }
-        Ok((status, body, location))
+        Ok((status, body, location, set_cookies))
     }
 }
 

@@ -57,6 +57,28 @@ fn env_path(var: &str, rest: &[&str]) -> Option<PathBuf> {
     Some(p)
 }
 
+fn gemini_app_versions() -> Vec<Option<PathBuf>> {
+    let Some(base) = env_path("LOCALAPPDATA", &["Google", "Gemini"]) else {
+        return vec![];
+    };
+    let Ok(entries) = std::fs::read_dir(&base) else {
+        return vec![];
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_dir()
+                && p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("app-"))
+        })
+        .collect();
+    dirs.sort();
+    dirs.reverse();
+    dirs.into_iter().map(|d| Some(d.join("Gemini.exe"))).collect()
+}
+
 /// 依序嘗試的圖示來源。
 fn candidates(p: Provider) -> Vec<PathBuf> {
     let v = match p {
@@ -74,6 +96,11 @@ fn candidates(p: Provider) -> Vec<PathBuf> {
             env_path("LOCALAPPDATA", &["Programs", "Antigravity", "Antigravity.exe"]),
             env_path("LOCALAPPDATA", &["Programs", "Antigravity IDE", "Antigravity IDE.exe"]),
         ],
+        Provider::Gemini => {
+            let mut list = vec![env_path("LOCALAPPDATA", &["Google", "Gemini", "Gemini.exe"])];
+            list.extend(gemini_app_versions());
+            list
+        }
     };
     v.into_iter().flatten().filter(|p| p.is_file()).collect()
 }
@@ -196,5 +223,18 @@ pub fn get(p: Provider, size: i32, light: bool) -> Option<Rc<Icon>> {
 /// 清除圖示快取（新安裝好工具或手動重新檢查時重新嘗試載入）。
 pub fn clear_cache() {
     CACHE.with(|c| c.borrow_mut().clear());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extracts_gemini_icon_when_desktop_app_installed() {
+        let cands = candidates(Provider::Gemini);
+        if !cands.is_empty() {
+            assert!(get(Provider::Gemini, 18, false).is_some(), "應能從 {cands:?} 取出圖示");
+        }
+    }
 }
 

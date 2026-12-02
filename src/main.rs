@@ -7,6 +7,7 @@
 #![windows_subsystem = "windows"]
 
 mod claude_auth;
+mod gemini;
 mod http;
 mod icons;
 mod model;
@@ -19,7 +20,7 @@ mod wizard;
 
 use http::wide;
 use model::*;
-use providers::{Provider, ALL};
+use providers::{Provider, ALL, COUNT};
 use std::cell::RefCell;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
@@ -57,9 +58,10 @@ const CMD_TOGGLE_WIDGET: usize = 22;
 const CMD_SHOW_REMAINING: usize = 23;
 const CMD_OPEN_SETUP: usize = 24;
 const CMD_UPDATE: usize = 25;
+const CMD_OPEN_GEMINI: usize = 26;
+const CMD_LOGIN_GEMINI: usize = 27;
 const CMD_THEME_BASE: usize = 300;
 const THEME_NAMES: [&str; 3] = ["跟隨系統", "深色", "淺色"];
-const CMD_AGY_BASE: usize = 400;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_SETUP_DONE: u32 = WM_APP + 3;
 const WM_APP_UPDATE_CHECKED: u32 = WM_APP + 4;
@@ -84,8 +86,8 @@ struct Slot {
     retry_at: Option<i64>,
 }
 
-static SLOTS: Mutex<[Option<Slot>; 4]> = Mutex::new([None, None, None, None]);
-static HIDDEN: [AtomicBool; 4] = [const { AtomicBool::new(false) }; 4];
+static SLOTS: Mutex<[Option<Slot>; COUNT]> = Mutex::new([const { None }; COUNT]);
+static HIDDEN: [AtomicBool; COUNT] = [const { AtomicBool::new(false) }; COUNT];
 static CTL: AtomicIsize = AtomicIsize::new(0);
 
 // ---------- 自動更新狀態 ----------
@@ -245,8 +247,8 @@ pub(crate) fn post_setup_done(idx: usize) {
     }
 }
 
-/// 整理四家服務在環境設定精靈裡的狀態。
-pub(crate) fn build_setup_items(cli: &[bool; 4], running: &[bool; 4]) -> Vec<setup::ItemStatus> {
+/// 整理各家服務在環境設定精靈裡的狀態。
+pub(crate) fn build_setup_items(cli: &[bool; COUNT], running: &[bool; COUNT]) -> Vec<setup::ItemStatus> {
     ALL.iter()
         .map(|&p| {
             let s = slot(p);
@@ -414,11 +416,6 @@ fn load_hidden() {
     for p in ALL {
         HIDDEN[p.index()].store(mask & (1 << p.index()) != 0, Ordering::Relaxed);
     }
-}
-
-fn load_agy_period() {
-    let v = reg_get_dword(HKEY_CURRENT_USER, REG_APP, "AgyPeriod").filter(|v| *v <= 2).unwrap_or(0);
-    providers::AGY_PERIOD.store(v, Ordering::Relaxed);
 }
 
 fn save_hidden() {
@@ -1158,14 +1155,6 @@ unsafe fn show_menu() {
         }
         AppendMenuW(menu, MF_POPUP, sub as usize, wide("Copilot 帳號").as_ptr());
     }
-    // Antigravity 工作列上顯示 5 小時還是每週的額度。
-    let agy_now = providers::AGY_PERIOD.load(Ordering::Relaxed) as usize;
-    let agy_menu = CreatePopupMenu();
-    for (i, name) in providers::AGY_PERIOD_NAMES.iter().enumerate() {
-        let flags = MF_STRING | if i == agy_now { MF_CHECKED } else { MF_UNCHECKED };
-        AppendMenuW(agy_menu, flags, CMD_AGY_BASE + i, wide(name).as_ptr());
-    }
-    AppendMenuW(menu, MF_POPUP, agy_menu as usize, wide("Antigravity 顯示").as_ptr());
     // 顯示在哪個螢幕的工作列。
     let screens = taskbar::screens();
     if screens.len() > 1 {
@@ -1204,6 +1193,8 @@ unsafe fn show_menu() {
         }
     }
     add(CMD_OPEN_CLAUDE, "開啟 Claude 用量頁面", false);
+    add(CMD_OPEN_GEMINI, "開啟 Gemini 用量頁面", false);
+    add(CMD_LOGIN_GEMINI, "登入 Gemini 帳號…", false);
     add(CMD_AUTOSTART, "開機時自動啟動", reg_has_value(REG_RUN, RUN_NAME));
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     add(CMD_EXIT, "結束", false);
@@ -1223,20 +1214,27 @@ unsafe fn show_menu() {
         CMD_OPEN_CLAUDE => {
             ShellExecuteW(null_mut(), w!("open"), w!("https://claude.ai/settings/usage"), null(), null(), SW_SHOWNORMAL);
         }
+        CMD_OPEN_GEMINI => {
+            ShellExecuteW(null_mut(), w!("open"), w!("https://gemini.google.com/usage"), null(), null(), SW_SHOWNORMAL);
+        }
+        CMD_LOGIN_GEMINI => {
+            let idx = Provider::Gemini.index();
+            match gemini::launch_login(move || post_setup_done(idx)) {
+                Ok(()) => unhide_provider(Provider::Gemini),
+                Err(e) => {
+                    MessageBoxW(
+                        null_mut(),
+                        wide(&e).as_ptr(),
+                        wide("Gemini 登入").as_ptr(),
+                        MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+                    );
+                }
+            }
+        }
         CMD_EXIT => {
             DestroyWindow(ctl);
         }
         CMD_TOGGLE_WIDGET => toggle_widget(),
-        c if (CMD_AGY_BASE..CMD_AGY_BASE + providers::AGY_PERIOD_NAMES.len()).contains(&c) => {
-            let pref = (c - CMD_AGY_BASE) as u32;
-            providers::AGY_PERIOD.store(pref, Ordering::Relaxed);
-            reg_set_dword(REG_APP, "AgyPeriod", pref);
-            // 已經查到的資料直接重排，不用等下次查詢。
-            if let Some(q) = SLOTS.lock().unwrap()[Provider::Antigravity.index()].as_mut().and_then(|s| s.quota.as_mut()) {
-                providers::arrange_antigravity(q, pref);
-            }
-            ensure_widget();
-        }
         c if (CMD_THEME_BASE..CMD_THEME_BASE + THEME_NAMES.len()).contains(&c) => {
             let t = (c - CMD_THEME_BASE) as u32;
             let light = with(|u| {
@@ -1275,7 +1273,7 @@ unsafe fn show_menu() {
             });
             ensure_widget();
         }
-        c if (CMD_TOGGLE_BASE..CMD_TOGGLE_BASE + 4).contains(&c) => {
+        c if (CMD_TOGGLE_BASE..CMD_TOGGLE_BASE + COUNT).contains(&c) => {
             let i = c - CMD_TOGGLE_BASE;
             let now_hidden = !HIDDEN[i].load(Ordering::Relaxed);
             HIDDEN[i].store(now_hidden, Ordering::Relaxed);
@@ -1468,7 +1466,6 @@ fn debug_force_claude_refresh(report: &str) {
 /// `--dump <檔案>`：查一次全部，把提示文字寫到檔案後結束（驗證用）。
 fn dump(path: &str) {
     providers::set_copilot_login(reg_get_string(REG_APP, "CopilotAccount"));
-    load_agy_period();
     for p in ALL {
         store(p, p.fetch(), None);
     }
@@ -1569,7 +1566,6 @@ fn main() {
             })
         });
         CTL.store(ctl as isize, Ordering::Relaxed);
-        load_agy_period();
         let workers = ALL.iter().map(|p| spawn_worker(*p)).collect();
         let update_tx = spawn_update_checker();
         with(|u| {

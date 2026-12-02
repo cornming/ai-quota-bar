@@ -872,8 +872,8 @@ pub fn setup_wizard(view: &SetupView<'_>, scale: f32) -> (Frame, i32, Vec<HitBox
         let inner_w = card_w - pad_x * 2;
         let header_h = s(56.0);
         let header_gap = s(12.0);
-        let item_h = s(88.0);
-        let item_gap = s(10.0);
+        let item_h = s(84.0);
+        let item_gap = s(8.0);
         let footer_gap = s(14.0);
         let footer_h = s(42.0);
         let items_h = view.items.len() as i32 * item_h + (view.items.len() as i32 - 1).max(0) * item_gap;
@@ -1082,7 +1082,7 @@ pub fn setup_wizard(view: &SetupView<'_>, scale: f32) -> (Frame, i32, Vec<HitBox
 
             // 中間第 1 行：服務名稱 ＋ 狀態標籤。
             let (nw, nh) = name_f.measure(item.provider.name());
-            let row1_y = cy + s(11.0);
+            let row1_y = cy + s(9.0);
             let row1_h = s(20.0);
             name_f.draw(&mut cv, item.provider.name(), mid_x, row1_y + (row1_h - nh) / 2 + name_f.ascent(), th.value, 1.0);
 
@@ -1097,7 +1097,7 @@ pub fn setup_wizard(view: &SetupView<'_>, scale: f32) -> (Frame, i32, Vec<HitBox
             small_f.draw(&mut cv, &badge_txt, pill_x + s(6.0), pill_y + (pill_h - ph) / 2 + small_f.ascent(), status_c, 1.0);
 
             // 中間第 2 行：詳細狀態說明。
-            let row2_y = cy + s(35.0);
+            let row2_y = cy + s(32.0);
             let detail_fit = body_f.fit_text(&item.detail, mid_max_w);
             let (_, dh) = body_f.measure(&detail_fit);
             let detail_c = match item.state {
@@ -1108,7 +1108,7 @@ pub fn setup_wizard(view: &SetupView<'_>, scale: f32) -> (Frame, i32, Vec<HitBox
             body_f.draw(&mut cv, &detail_fit, mid_x, row2_y + (s(18.0) - dh) / 2 + body_f.ascent(), detail_c, 0.96);
 
             // 中間第 3 行：官方指令預覽（已就緒時顯示工具名稱）。
-            let row3_y = cy + s(57.0);
+            let row3_y = cy + s(54.0);
             let row3_h = s(21.0);
             if !item.command.is_empty() {
                 let code_txt = mono_f.fit_text(&format!("> {}", item.command), mid_max_w - s(12.0));
@@ -1142,6 +1142,7 @@ pub fn setup_wizard(view: &SetupView<'_>, scale: f32) -> (Frame, i32, Vec<HitBox
                 (Some(lbl), State::NeedsLogin | State::Error, false) => (lbl, BtnStyle::Warn),
                 (Some(lbl), State::Ready, false) => (lbl, BtnStyle::Ghost),
                 (Some(lbl), State::Checking, false) => (lbl, BtnStyle::Disabled),
+                (None, State::NotInstalled, _) => ("需要瀏覽器", BtnStyle::Disabled),
                 (None, _, _) => ("檢查中…", BtnStyle::Disabled),
             };
             draw_btn(
@@ -1183,7 +1184,7 @@ pub fn setup_wizard(view: &SetupView<'_>, scale: f32) -> (Frame, i32, Vec<HitBox
         let (notice_txt, notice_c) = match view.notice {
             Some(msg) => (body_f.fit_text(msg, notice_max_w), head_c),
             None => (
-                body_f.fit_text("點擊「安裝並登入」會開啟 PowerShell，按 Enter 確認後才執行。", notice_max_w),
+                body_f.fit_text("點擊「安裝並登入」會開啟 PowerShell（Gemini 則開啟專屬瀏覽器視窗）。", notice_max_w),
                 th.label,
             ),
         };
@@ -1250,7 +1251,7 @@ mod tests {
         use crate::model::{FetchError, Quota, Window};
         let q = Quota {
             plan: Some("pro".into()),
-            windows: vec![Window { short: "5H".into(), name: "5 小時".into(), used: 20.0, resets_at: None, detail: None, period: None }],
+            windows: vec![Window { short: "5H".into(), name: "5 小時".into(), used: 20.0, resets_at: None, detail: None }],
             extra: vec![],
         };
         let items = vec![
@@ -1258,13 +1259,14 @@ mod tests {
             setup::diagnose(Provider::Codex, true, None, Some(&FetchError::NotSetUp("找不到".into())), true, false),
             setup::diagnose(Provider::Copilot, true, None, Some(&FetchError::NotSetUp("找不到".into())), false, false),
             setup::diagnose(Provider::Antigravity, true, None, Some(&FetchError::LoginExpired("過期".into())), true, false),
+            setup::diagnose(Provider::Gemini, true, None, Some(&FetchError::NotSetUp("找不到".into())), true, false),
         ];
         let view = SetupView { items: &items, hover: None, pressed: None, notice: None, light: false };
         let (frame, shadow, hits) = setup_wizard(&view, 1.0);
-        assert!(frame.w > 600 && frame.h > 500);
+        assert!(frame.w > 600 && frame.h > 550);
         assert!(shadow > 0);
-        // 4 家 × (主按鈕 + 複製 + 官網) + 關閉× + 重新檢查 + 關閉 = 15 個點擊區。
-        assert_eq!(hits.len(), 15);
+        // 5 家 × (主按鈕 + 複製 + 官網) + 關閉× + 重新檢查 + 關閉 = 18 個點擊區。
+        assert_eq!(hits.len(), 18);
         for (i, a) in hits.iter().enumerate() {
             assert!(a.rect[0] >= shadow && a.rect[2] <= frame.w - shadow);
             assert!(a.rect[1] >= shadow && a.rect[3] <= frame.h - shadow);
@@ -1283,7 +1285,7 @@ mod tests {
         let dir = std::env::var("PREVIEW_DIR").expect("PREVIEW_DIR");
         let q = Quota {
             plan: Some("pro".into()),
-            windows: vec![Window { short: "5H".into(), name: "5 小時".into(), used: 25.0, resets_at: None, detail: None, period: None }],
+            windows: vec![Window { short: "5H".into(), name: "5 小時".into(), used: 25.0, resets_at: None, detail: None }],
             extra: vec![],
         };
         let items = vec![
@@ -1291,6 +1293,7 @@ mod tests {
             setup::diagnose(Provider::Codex, true, None, Some(&FetchError::NotSetUp("找不到".into())), true, false),
             setup::diagnose(Provider::Copilot, true, None, Some(&FetchError::NotSetUp("找不到".into())), false, false),
             setup::diagnose(Provider::Antigravity, true, None, Some(&FetchError::NotSetUp("找不到".into())), false, false),
+            setup::diagnose(Provider::Gemini, true, None, Some(&FetchError::NotSetUp("找不到".into())), true, false),
         ];
         for (light, bg, name) in [(false, [0x22, 0x1E, 0x1A], "setup-dark"), (true, [0xEE, 0xEA, 0xE6], "setup-light")] {
             let view = SetupView {
@@ -1341,7 +1344,7 @@ mod tests {
             Block { provider: Some(Provider::Claude), name: "CLAUDE".into(), rows: vec![row("5H", 36.0), row("7D", 78.0)], stale: false },
             Block { provider: Some(Provider::Codex), name: "CODEX".into(), rows: vec![row("30D", 0.0)], stale: false },
             Block { provider: Some(Provider::Copilot), name: "COPILOT".into(), rows: vec![row("PREM", 93.0)], stale: false },
-            Block { provider: Some(Provider::Antigravity), name: "AGY".into(), rows: vec![row("GEM", 23.0), row("C+G", 51.0)], stale: true },
+            Block { provider: Some(Provider::Antigravity), name: "AGY".into(), rows: vec![row("5H", 23.0), row("7D", 51.0)], stale: true },
         ];
         for (light, dark_bar, bg, name) in [(false, true, [0x1C, 0x1C, 0x1C], "dark"), (true, false, [0xEE, 0xEE, 0xEE], "light")] {
             for scale in [1.0f32, 1.5] {
@@ -1392,7 +1395,7 @@ mod tests {
             Block { provider: Some(Provider::Claude), name: "CLAUDE".into(), rows: vec![row("5H", 43.0), row("7D", 81.0)], stale: false },
             Block { provider: Some(Provider::Codex), name: "CODEX".into(), rows: vec![row("5H", 12.0), row("7D", 35.0)], stale: false },
             Block { provider: Some(Provider::Copilot), name: "COPILOT".into(), rows: vec![row("PREM", 63.0)], stale: false },
-            Block { provider: Some(Provider::Antigravity), name: "AGY".into(), rows: vec![row("GEM", 18.0), row("C+G", 93.0)], stale: false },
+            Block { provider: Some(Provider::Antigravity), name: "AGY".into(), rows: vec![row("5H", 18.0), row("7D", 45.0)], stale: false },
         ];
         let save = |f: &Frame, name: &str| {
             let mut out = Vec::new();
@@ -1414,10 +1417,8 @@ mod tests {
             tl(TipKind::Header, "Copilot（business）", None),
             tl(TipKind::Body, "進階請求：已用 63%（剩 37%），剩 703 / 1900 次，12/1 08:00 重置（5 天 17 小時後）", Some(63.0)),
             tl(TipKind::Header, "Antigravity", None),
-            tl(TipKind::Body, "Gemini Models（每週）：已用 18%（剩 82%），12/1 09:21 重置（5 天 18 小時後）", Some(18.0)),
-            tl(TipKind::Body, "Claude and GPT models（每週）：已用 93%（剩 7%），11/30 11:07 重置（4 天 20 小時後）", Some(93.0)),
-            tl(TipKind::Body, "Gemini Models（5 小時）：已用 2%（剩 98%），18:44 重置（4 小時 14 分後）", Some(2.0)),
-            tl(TipKind::Body, "Claude and GPT models（5 小時）：已用 0%（剩 100%），18:50 重置（4 小時 20 分後）", Some(0.0)),
+            tl(TipKind::Body, "5 小時：已用 2%（剩 98%），18:44 重置（4 小時 14 分後）", Some(2.0)),
+            tl(TipKind::Body, "每週：已用 18%（剩 82%），12/1 09:21 重置（5 天 18 小時後）", Some(18.0)),
             tl(TipKind::Footer, "左鍵：立即更新　右鍵：選單", None),
         ];
         for (light, name) in [(false, "dark"), (true, "light")] {

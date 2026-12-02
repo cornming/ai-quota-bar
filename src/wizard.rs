@@ -5,7 +5,7 @@
 //! 啟動可見的 PowerShell 引導安裝／登入視窗。
 
 use crate::http::wide;
-use crate::providers::ALL;
+use crate::providers::{Provider, ALL, COUNT};
 use crate::render::{self, HitBox, SetupAction, SetupView};
 use crate::setup;
 use std::cell::RefCell;
@@ -37,8 +37,8 @@ struct State {
     tracking: bool,
     light: bool,
     scale: f32,
-    cli_installed: [bool; 4],
-    running: [bool; 4],
+    cli_installed: [bool; COUNT],
+    running: [bool; COUNT],
     notice: Option<(String, Instant)>,
 }
 
@@ -54,8 +54,8 @@ impl Default for State {
             tracking: false,
             light: false,
             scale: 1.0,
-            cli_installed: [false; 4],
-            running: [false; 4],
+            cli_installed: [false; COUNT],
+            running: [false; COUNT],
             notice: None,
         }
     }
@@ -65,13 +65,8 @@ thread_local! {
     static WIZ: RefCell<State> = RefCell::new(State::default());
 }
 
-fn probe_clis() -> [bool; 4] {
-    [
-        setup::cli_installed(ALL[0]),
-        setup::cli_installed(ALL[1]),
-        setup::cli_installed(ALL[2]),
-        setup::cli_installed(ALL[3]),
-    ]
+fn probe_clis() -> [bool; COUNT] {
+    std::array::from_fn(|i| setup::cli_installed(ALL[i]))
 }
 
 /// 註冊精靈視窗類別（程式啟動時呼叫一次）。
@@ -318,7 +313,11 @@ unsafe fn handle_action(hwnd: HWND, action: SetupAction) {
             let sp = setup::spec(p);
             let cmd = if cli { sp.login_cmd } else { sp.install_cmd };
             if copy_to_clipboard(hwnd, cmd) {
-                set_notice(format!("✓ 已複製指令：{cmd}"));
+                if p == Provider::Gemini {
+                    set_notice(format!("✓ 已複製網址：{cmd}"));
+                } else {
+                    set_notice(format!("✓ 已複製指令：{cmd}"));
+                }
             } else {
                 set_notice("無法存取剪貼簿，請再試一次".into());
             }
@@ -334,7 +333,11 @@ unsafe fn handle_action(hwnd: HWND, action: SetupAction) {
                 Ok(()) => {
                     // 若該服務先前被隱藏，順便取消隱藏，設定好就能立刻在工作列看到。
                     crate::unhide_provider(p);
-                    set_notice(format!("已開啟 PowerShell 視窗設定 {}，按 Enter 確認後開始。", p.name()));
+                    if p == Provider::Gemini {
+                        set_notice("已開啟 Gemini 登入視窗，登入完成後關閉視窗就會自動檢查額度。".into());
+                    } else {
+                        set_notice(format!("已開啟 PowerShell 視窗設定 {}，按 Enter 確認後開始。", p.name()));
+                    }
                 }
                 Err(e) => {
                     WIZ.with(|w| w.borrow_mut().running[idx] = false);

@@ -1,13 +1,14 @@
-//! 四家的額度來源。每家分成「取得」（讀登入資料、連線）與「解析」（純函式，有測試）。
+//! 各家的額度來源。每家分成「取得」（讀登入資料或網頁階段、連線）與「解析」（純函式，有測試）。
 //!
-//! 都是讀各工具已經存好的登入資料；只有 Claude 的登入快到期時會照 Claude Code 的流程更新並寫回（見 claude_auth）。
+//! Claude、Codex、Copilot、Antigravity 讀各工具已經存好的登入資料；
+//! Gemini 透過專屬瀏覽器設定檔讀取 `gemini.google.com/usage`；
+//! 只有 Claude 的登入快到期時會照 Claude Code 的流程更新並寫回（見 claude_auth）。
 
-use crate::{claude_auth, http};
+use crate::{claude_auth, gemini, http};
 use crate::model::*;
 use serde_json::Value;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -16,9 +17,18 @@ pub enum Provider {
     Codex,
     Copilot,
     Antigravity,
+    Gemini,
 }
 
-pub const ALL: [Provider; 4] = [Provider::Claude, Provider::Codex, Provider::Copilot, Provider::Antigravity];
+pub const COUNT: usize = 5;
+
+pub const ALL: [Provider; COUNT] = [
+    Provider::Claude,
+    Provider::Codex,
+    Provider::Copilot,
+    Provider::Antigravity,
+    Provider::Gemini,
+];
 
 impl Provider {
     pub fn index(self) -> usize {
@@ -30,6 +40,7 @@ impl Provider {
             Provider::Codex => "Codex",
             Provider::Copilot => "Copilot",
             Provider::Antigravity => "Antigravity",
+            Provider::Gemini => "Gemini",
         }
     }
     /// 工作列上的名稱。
@@ -39,14 +50,15 @@ impl Provider {
             Provider::Codex => "CODEX",
             Provider::Copilot => "COPILOT",
             Provider::Antigravity => "AGY",
+            Provider::Gemini => "GEMINI",
         }
     }
-    /// 自動更新間隔。Antigravity 每次要啟動 CLI，所以拉長。
+    /// 自動更新間隔。Antigravity 每次要啟動 CLI，所以拉長；Gemini 平時走純 WinHTTP 查詢並維持 Cookie。
     pub fn interval(self) -> Duration {
         match self {
             Provider::Antigravity => Duration::from_secs(600),
-            // Claude 的用量 API 限流比較嚴（Claude Code 自己也會查），間隔拉長。
-            Provider::Claude => Duration::from_secs(300),
+            // Claude 的用量 API 限流比較嚴（Claude Code 自己也會查）；Gemini 5 分鐘一次可同時維持 Set-Cookie 輪替。
+            Provider::Claude | Provider::Gemini => Duration::from_secs(300),
             _ => Duration::from_secs(120),
         }
     }
@@ -56,6 +68,7 @@ impl Provider {
             Provider::Codex => codex(),
             Provider::Copilot => copilot(),
             Provider::Antigravity => antigravity(),
+            Provider::Gemini => gemini::fetch(),
         }
     }
 }
@@ -157,7 +170,6 @@ pub fn parse_claude(v: &Value, plan: Option<String>) -> Result<Quota, FetchError
             used: pct(&w["utilization"])?,
             resets_at: w["resets_at"].as_str().and_then(parse_time),
             detail: None,
-            period: None,
         })
     };
     let windows: Vec<Window> = [win("five_hour", "5H", "5 小時"), win("seven_day", "7D", "每週")]
@@ -215,7 +227,7 @@ pub fn parse_codex(v: &Value, now: i64) -> Result<Quota, FetchError> {
             let resets_at = w["reset_at"]
                 .as_i64()
                 .or_else(|| w["reset_after_seconds"].as_i64().map(|s| now + s));
-            Some(Window { short, name, used, resets_at, detail: None, period: None })
+            Some(Window { short, name, used, resets_at, detail: None })
         })
         .collect();
     if windows.is_empty() {
@@ -363,7 +375,6 @@ pub fn parse_copilot(v: &Value) -> Result<Quota, FetchError> {
             used: (100.0 - remaining).clamp(0.0, 100.0),
             resets_at,
             detail: left.map(|l| format!("剩 {} / {} 次", l.floor() as i64, entitlement as i64)),
-            period: None,
         })
     })
     .collect();
@@ -435,73 +446,53 @@ fn antigravity() -> Result<Quota, FetchError> {
             FetchError::Other("agy 回應格式無法辨識".into())
         }
     })?;
-    parse_antigravity(&v, AGY_PERIOD.load(Ordering::Relaxed))
+    parse_antigravity(&v)
 }
 
-/// Antigravity 工作列上每組要顯示哪個時間長度：0 最緊的、1 五小時、2 每週。
-pub static AGY_PERIOD: AtomicU32 = AtomicU32::new(0);
-/// 選單上的名稱，順序對應 `AGY_PERIOD` 的值。
-pub const AGY_PERIOD_NAMES: [&str; 3] = ["較緊的那個", "5 小時", "每週"];
-
-pub fn parse_antigravity(v: &Value, pref: u32) -> Result<Quota, FetchError> {
+pub fn parse_antigravity(v: &Value) -> Result<Quota, FetchError> {
     let is_usage = v["command"]["name"].as_str() == Some("usage") && v["num_turns"].as_i64() == Some(0);
     if !is_usage {
         return Err(FetchError::Disabled(
             "agy 沒有把 /usage 當指令處理，為了不消耗額度已停用 Antigravity，重開程式才會再試".into(),
         ));
     }
-    let mut windows = Vec::new();
-    for g in v["command"]["data"]["groups"].as_array().into_iter().flatten() {
-        let gname = g["name"].as_str().unwrap_or("?");
-        let short = if gname.starts_with("Gemini") { "GEM" } else { "C+G" };
-        windows.extend(g["buckets"].as_array().into_iter().flatten().filter_map(|b| {
+    let groups = v["command"]["data"]["groups"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+    let target = groups
+        .iter()
+        .find(|g| g["name"].as_str().is_some_and(|n| n.starts_with("Gemini")))
+        .or_else(|| groups.first());
+
+    let mut keyed: Vec<(u8, Window)> = target
+        .and_then(|g| g["buckets"].as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|b| {
             let remaining = pct(&b["remaining_fraction"])?;
-            let (win, period) = match b["window"].as_str() {
-                Some("5h") => ("5 小時", Some("5h")),
-                Some("weekly") => ("每週", Some("weekly")),
-                Some(other) => (other, None),
-                None => ("?", None),
+            let (order, short, name) = match b["window"].as_str() {
+                Some("5h") => (0u8, "5H".to_string(), "5 小時".to_string()),
+                Some("weekly") => (1u8, "7D".to_string(), "每週".to_string()),
+                Some(other) => (2u8, other.to_uppercase(), other.to_string()),
+                None => (3u8, "?".to_string(), "?".to_string()),
             };
-            Some(Window {
-                short: short.into(),
-                name: format!("{gname}（{win}）"),
-                used: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0),
-                resets_at: b["reset_time"].as_str().and_then(parse_time),
-                detail: None,
-                period,
-            })
-        }));
-    }
+            Some((
+                order,
+                Window {
+                    short,
+                    name,
+                    used: ((1.0 - remaining) * 100.0).clamp(0.0, 100.0),
+                    resets_at: b["reset_time"].as_str().and_then(parse_time),
+                    detail: None,
+                },
+            ))
+        })
+        .collect();
+
+    keyed.sort_by_key(|(order, _)| *order);
+    let windows: Vec<Window> = keyed.into_iter().map(|(_, w)| w).collect();
     if windows.is_empty() {
         return Err(FetchError::Other("Antigravity 沒有回報額度".into()));
     }
-    let mut q = Quota { plan: None, windows, extra: Vec::new() };
-    arrange_antigravity(&mut q, pref);
-    Ok(q)
-}
-
-/// 每組（GEM、C+G）挑一個放工作列，其他放提示文字。`pref` 見 `AGY_PERIOD`；
-/// 指定的時間長度那組沒有時，退回顯示較緊的那個。切換時直接重排，不用重新查詢。
-pub fn arrange_antigravity(q: &mut Quota, pref: u32) {
-    let all: Vec<Window> = q.windows.drain(..).chain(q.extra.drain(..)).collect();
-    let mut groups: Vec<Vec<Window>> = Vec::new();
-    for w in all {
-        match groups.iter_mut().find(|g| g[0].short == w.short) {
-            Some(g) => g.push(w),
-            None => groups.push(vec![w]),
-        }
-    }
-    let want = match pref {
-        1 => Some("5h"),
-        2 => Some("weekly"),
-        _ => None,
-    };
-    for mut g in groups {
-        g.sort_by(|a, b| b.used.total_cmp(&a.used));
-        let i = want.and_then(|p| g.iter().position(|w| w.period == Some(p))).unwrap_or(0);
-        q.windows.push(g.remove(i));
-        q.extra.extend(g);
-    }
+    Ok(Quota { plan: None, windows, extra: Vec::new() })
 }
 
 #[cfg(test)]
@@ -604,33 +595,32 @@ mod tests {
 
     #[test]
     fn antigravity_fixture() {
-        let q = parse_antigravity(&fixture("antigravity"), 0).unwrap();
+        let q = parse_antigravity(&fixture("antigravity")).unwrap();
         assert_eq!(q.windows.len(), 2);
-        assert_eq!(q.windows[0].short, "GEM");
-        assert!((q.windows[0].used - 41.998).abs() < 0.01, "取 5 小時（較緊）");
-        assert_eq!(q.windows[1].short, "C+G");
-        assert!((q.windows[1].used - 50.87).abs() < 0.01, "取每週（較緊）");
-        assert_eq!(q.extra.len(), 2);
+        assert!(q.extra.is_empty());
+        assert_eq!(q.windows[0].short, "5H");
+        assert_eq!(q.windows[0].name, "5 小時");
+        assert!((q.windows[0].used - 41.998).abs() < 0.01);
+        assert_eq!(q.windows[1].short, "7D");
+        assert_eq!(q.windows[1].name, "每週");
+        assert!((q.windows[1].used - 20.467).abs() < 0.01);
     }
 
     #[test]
-    fn antigravity_pick_period() {
-        let mut q = parse_antigravity(&fixture("antigravity"), 2).unwrap();
-        let periods = |q: &Quota| q.windows.iter().map(|w| (w.short.clone(), w.period)).collect::<Vec<_>>();
-        assert_eq!(periods(&q), [("GEM".into(), Some("weekly")), ("C+G".into(), Some("weekly"))]);
-        arrange_antigravity(&mut q, 1);
-        assert_eq!(periods(&q), [("GEM".into(), Some("5h")), ("C+G".into(), Some("5h"))]);
-        assert_eq!(q.extra.len(), 2);
-        arrange_antigravity(&mut q, 0);
-        assert_eq!(q, parse_antigravity(&fixture("antigravity"), 0).unwrap());
-    }
-
-    #[test]
-    fn antigravity_missing_period_falls_back() {
+    fn antigravity_falls_back_to_single_renamed_group() {
         let v = serde_json::json!({"num_turns": 0, "command": {"name": "usage", "data": {"groups": [
-            {"name": "Gemini", "buckets": [{"window": "weekly", "remaining_fraction": 0.8}]}]}}});
-        let q = parse_antigravity(&v, 1).unwrap();
-        assert_eq!(q.windows[0].period, Some("weekly"));
+            {"name": "Default", "buckets": [
+                {"window": "weekly", "remaining_fraction": 0.8},
+                {"window": "5h", "remaining_fraction": 0.65}
+            ]}]}}});
+        let q = parse_antigravity(&v).unwrap();
+        assert_eq!(q.windows.len(), 2);
+        assert_eq!(q.windows[0].short, "5H");
+        assert_eq!(q.windows[0].name, "5 小時");
+        assert!((q.windows[0].used - 35.0).abs() < 0.01);
+        assert_eq!(q.windows[1].short, "7D");
+        assert_eq!(q.windows[1].name, "每週");
+        assert!((q.windows[1].used - 20.0).abs() < 0.01);
         assert!(q.extra.is_empty());
     }
 
@@ -638,6 +628,6 @@ mod tests {
     fn antigravity_rejects_prompt_answers() {
         // CLI 若把 /usage 當成提問，回應會有 num_turns > 0 且沒有 command。
         let v = serde_json::json!({"status": "SUCCESS", "response": "…", "num_turns": 1});
-        assert!(matches!(parse_antigravity(&v, 0), Err(FetchError::Disabled(_))));
+        assert!(matches!(parse_antigravity(&v), Err(FetchError::Disabled(_))));
     }
 }

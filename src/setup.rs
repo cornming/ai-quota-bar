@@ -73,6 +73,15 @@ pub fn spec(p: Provider) -> Spec {
             login_hint: Some("首次啟動 agy 會開啟瀏覽器登入；登入完成後輸入 /exit 或按兩次 Ctrl+D 即可離開。"),
             docs_url: "https://antigravity.google/docs/getting-started",
         },
+        Provider::Gemini => Spec {
+            tool: "Gemini 網頁（專屬 Chrome / Edge 設定檔）",
+            badge: "GM",
+            summary: "透過專屬瀏覽器視窗登入 Google 帳號，背景自動查 5 小時／每週額度",
+            install_cmd: "https://gemini.google.com/usage",
+            login_cmd: "https://gemini.google.com/usage",
+            login_hint: Some("登入 Google 帳號並看到用量頁面後，直接關閉視窗即可。"),
+            docs_url: "https://gemini.google.com/usage",
+        },
     }
 }
 
@@ -131,7 +140,11 @@ pub fn diagnose(
             provider: p,
             state: State::Checking,
             badge: "設定中".into(),
-            detail: "已開啟 PowerShell 視窗，完成後會自動重新檢查".into(),
+            detail: if p == Provider::Gemini {
+                "已開啟 Gemini 登入視窗，完成登入並關閉視窗後會自動重新檢查".into()
+            } else {
+                "已開啟 PowerShell 視窗，完成後會自動重新檢查".into()
+            },
             command: if cli_installed { sp.login_cmd.into() } else { sp.install_cmd.into() },
             primary_label: Some("設定中…"),
             mode: if cli_installed { RunMode::LoginOnly } else { RunMode::InstallAndLogin },
@@ -176,7 +189,31 @@ pub fn diagnose(
 
     match error {
         Some(FetchError::NotSetUp(msg)) => {
-            if cli_installed {
+            if p == Provider::Gemini {
+                if cli_installed {
+                    ItemStatus {
+                        provider: p,
+                        state: State::NeedsLogin,
+                        badge: "尚未登入".into(),
+                        detail: "點擊右側開啟專屬瀏覽器登入 Google 帳號（不影響原本瀏覽器）".into(),
+                        command: sp.login_cmd.into(),
+                        primary_label: Some("登入 Gemini"),
+                        mode: RunMode::LoginOnly,
+                        running: false,
+                    }
+                } else {
+                    ItemStatus {
+                        provider: p,
+                        state: State::NotInstalled,
+                        badge: "缺少瀏覽器".into(),
+                        detail: "需要本機安裝 Chrome 或 Edge 瀏覽器".into(),
+                        command: sp.docs_url.into(),
+                        primary_label: None,
+                        mode: RunMode::LoginOnly,
+                        running: false,
+                    }
+                }
+            } else if cli_installed {
                 let detail = if msg.contains("沒有 Copilot") || msg.contains("訂閱已結束") {
                     format!("{msg}（可改登入其他帳號）")
                 } else {
@@ -207,10 +244,12 @@ pub fn diagnose(
         }
         Some(FetchError::LoginExpired(_)) => {
             let mode = if cli_installed { RunMode::LoginOnly } else { RunMode::InstallAndLogin };
-            let (label, cmd) = if cli_installed {
-                ("重新登入", sp.login_cmd)
+            let (label, cmd) = if p == Provider::Gemini {
+                (if cli_installed { Some("重新登入") } else { None }, sp.login_cmd)
+            } else if cli_installed {
+                (Some("重新登入"), sp.login_cmd)
             } else {
-                ("安裝並登入", sp.install_cmd)
+                (Some("安裝並登入"), sp.install_cmd)
             };
             ItemStatus {
                 provider: p,
@@ -218,8 +257,8 @@ pub fn diagnose(
                 badge: "登入過期".into(),
                 detail: "登入憑證已過期，請重新登入以恢復顯示".into(),
                 command: cmd.into(),
-                primary_label: Some(label),
-                mode,
+                primary_label: label,
+                mode: if p == Provider::Gemini { RunMode::LoginOnly } else { mode },
                 running: false,
             }
         }
@@ -229,16 +268,26 @@ pub fn diagnose(
             badge: "已停用".into(),
             detail: msg.clone(),
             command: sp.login_cmd.into(),
-            primary_label: Some(if cli_installed { "前往登入" } else { "安裝並登入" }),
-            mode: if cli_installed { RunMode::LoginOnly } else { RunMode::InstallAndLogin },
+            primary_label: if p == Provider::Gemini {
+                cli_installed.then_some("登入 Gemini")
+            } else {
+                Some(if cli_installed { "前往登入" } else { "安裝並登入" })
+            },
+            mode: if p == Provider::Gemini || cli_installed { RunMode::LoginOnly } else { RunMode::InstallAndLogin },
             running: false,
         },
         Some(FetchError::RateLimited(msg) | FetchError::Other(msg)) => {
-            let mode = if cli_installed { RunMode::LoginOnly } else { RunMode::InstallAndLogin };
-            let (label, cmd) = if cli_installed {
-                ("前往登入", sp.login_cmd)
+            let mode = if p == Provider::Gemini || cli_installed {
+                RunMode::LoginOnly
             } else {
-                ("安裝並登入", sp.install_cmd)
+                RunMode::InstallAndLogin
+            };
+            let (label, cmd) = if p == Provider::Gemini {
+                (cli_installed.then_some("登入 Gemini"), sp.login_cmd)
+            } else if cli_installed {
+                (Some("前往登入"), sp.login_cmd)
+            } else {
+                (Some("安裝並登入"), sp.install_cmd)
             };
             ItemStatus {
                 provider: p,
@@ -246,7 +295,7 @@ pub fn diagnose(
                 badge: "異常".into(),
                 detail: msg.clone(),
                 command: cmd.into(),
-                primary_label: Some(label),
+                primary_label: label,
                 mode,
                 running: false,
             }
@@ -254,11 +303,21 @@ pub fn diagnose(
         None => ItemStatus {
             provider: p,
             state: if cli_installed { State::NeedsLogin } else { State::NotInstalled },
-            badge: if cli_installed { "尚未登入".into() } else { "尚未安裝".into() },
+            badge: if cli_installed {
+                "尚未登入".into()
+            } else if p == Provider::Gemini {
+                "缺少瀏覽器".into()
+            } else {
+                "尚未安裝".into()
+            },
             detail: sp.summary.into(),
             command: if cli_installed { sp.login_cmd.into() } else { sp.install_cmd.into() },
-            primary_label: Some(if cli_installed { "前往登入" } else { "安裝並登入" }),
-            mode: if cli_installed { RunMode::LoginOnly } else { RunMode::InstallAndLogin },
+            primary_label: if p == Provider::Gemini {
+                cli_installed.then_some("登入 Gemini")
+            } else {
+                Some(if cli_installed { "前往登入" } else { "安裝並登入" })
+            },
+            mode: if p == Provider::Gemini || cli_installed { RunMode::LoginOnly } else { RunMode::InstallAndLogin },
             running: false,
         },
     }
@@ -338,6 +397,10 @@ fn find_exe(extra_files: Vec<Option<PathBuf>>, names: &[&str]) -> Option<PathBuf
     search_in_dirs(names, &fresh_path_dirs())
 }
 
+pub fn find_in_path(names: &[&str]) -> Option<PathBuf> {
+    search_in_dirs(names, &fresh_path_dirs())
+}
+
 pub fn find_claude() -> Option<PathBuf> {
     find_exe(
         vec![
@@ -388,6 +451,7 @@ pub fn cli_installed(p: Provider) -> bool {
         Provider::Codex => find_codex().is_some(),
         Provider::Copilot => find_gh().is_some(),
         Provider::Antigravity => find_agy().is_some(),
+        Provider::Gemini => crate::gemini::find_browser().is_some(),
     }
 }
 
@@ -493,11 +557,15 @@ pub fn build_script(p: Provider, mode: RunMode) -> String {
 /// 寫出暫存 UTF-8 (含 BOM) `.ps1` 並以獨立可見的 PowerShell 視窗執行；
 /// 視窗關閉後自動刪暫存檔並呼叫 `on_done`（在背景執行緒執行）。
 pub fn launch(p: Provider, mode: RunMode, on_done: impl FnOnce() + Send + 'static) -> Result<(), String> {
+    if p == Provider::Gemini {
+        return crate::gemini::launch_login(on_done);
+    }
     let tag = match p {
         Provider::Claude => "claude",
         Provider::Codex => "codex",
         Provider::Copilot => "copilot",
         Provider::Antigravity => "antigravity",
+        Provider::Gemini => "gemini",
     };
     let script_path = std::env::temp_dir().join(format!("ai-quota-bar-setup-{tag}-{}.ps1", std::process::id()));
     let content = build_script(p, mode);
@@ -568,7 +636,6 @@ mod tests {
                 used: 20.0,
                 resets_at: None,
                 detail: None,
-                period: None,
             }],
             extra: vec![],
         };
@@ -591,8 +658,64 @@ mod tests {
     }
 
     #[test]
+    fn diagnoses_gemini_browser_login_states() {
+        let missing_browser = diagnose(
+            Provider::Gemini,
+            true,
+            None,
+            Some(&FetchError::NotSetUp("找不到瀏覽器".into())),
+            false,
+            false,
+        );
+        assert_eq!(missing_browser.state, State::NotInstalled);
+        assert_eq!(missing_browser.badge, "缺少瀏覽器");
+        assert_eq!(missing_browser.primary_label, None);
+
+        let needs_login = diagnose(
+            Provider::Gemini,
+            true,
+            None,
+            Some(&FetchError::NotSetUp("尚未登入".into())),
+            true,
+            false,
+        );
+        assert_eq!(needs_login.state, State::NeedsLogin);
+        assert_eq!(needs_login.primary_label, Some("登入 Gemini"));
+        assert_eq!(needs_login.mode, RunMode::LoginOnly);
+
+        let expired = diagnose(
+            Provider::Gemini,
+            true,
+            None,
+            Some(&FetchError::LoginExpired("過期".into())),
+            true,
+            false,
+        );
+        assert_eq!(expired.state, State::NeedsLogin);
+        assert_eq!(expired.primary_label, Some("重新登入"));
+
+        let q = Quota {
+            plan: Some("Pro".into()),
+            windows: vec![Window {
+                short: "5H".into(),
+                name: "5 小時".into(),
+                used: 15.0,
+                resets_at: None,
+                detail: None,
+            }],
+            extra: vec![],
+        };
+        let ready = diagnose(Provider::Gemini, true, Some(&q), None, true, false);
+        assert_eq!(ready.state, State::Ready);
+        assert!(ready.detail.contains("Pro"));
+    }
+
+    #[test]
     fn script_lists_commands_and_waits_for_confirmation() {
         for p in crate::providers::ALL {
+            if p == Provider::Gemini {
+                continue;
+            }
             let sp = spec(p);
             let s1 = build_script(p, RunMode::InstallAndLogin);
             assert!(s1.contains(sp.install_cmd), "{} 腳本應包含安裝指令", p.name());
