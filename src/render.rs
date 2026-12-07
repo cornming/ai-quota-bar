@@ -30,8 +30,6 @@ const LABEL: Rgb = hex(0xA6D4E4);
 const VALUE: Rgb = hex(0xFFFFFF);
 const SEG_OFF: Rgb = hex(0x1C3A48);
 const IDLE: Rgb = hex(0x76858D);
-/// 資料過期時內容的透明度。
-const STALE: f32 = 0.55;
 /// LED 進度條的格數。
 const SEGMENTS: i32 = 8;
 
@@ -50,26 +48,35 @@ pub struct Theme {
     idle: Rgb,
     scan_alpha: f32,
     border_alpha: (f32, f32),
+    /// LED 與狀態燈的光暈；淺色面板上「加亮」只會變成白暈，所以是 0。
     glow_alpha: f32,
+    /// 資料過期時內容的透明度。
+    stale_alpha: f32,
+    /// 文字覆蓋率的 gamma；淺底深字要更小（筆畫更實），否則看起來又細又糊。
+    text_gamma: f32,
 }
 
 pub fn theme(light: bool) -> Theme {
     if light {
         Theme {
-            panel: hex(0xE8F0F5),
-            panel_top: hex(0xFAFCFE),
+            // 面板比 Windows 淺色工作列（約 #EEF0F3）更白，才分得出來。
+            panel: hex(0xF4F8FB),
+            panel_top: hex(0xFFFFFF),
             panel_alpha: 1.0,
-            accent: hex(0x0A8FB0),
-            warn: hex(0xC46A00),
-            crit: hex(0xD21A48),
+            accent: hex(0x0580AA),
+            warn: hex(0xB85F00),
+            crit: hex(0xCC1442),
             name: hex(0x0B3A4A),
-            label: hex(0x2A4552),
+            label: hex(0x1C3440),
             value: hex(0x000000),
-            seg_off: hex(0xC2D2DB),
-            idle: hex(0x7A8A93),
-            scan_alpha: 0.015,
-            border_alpha: (0.40, 0.75),
-            glow_alpha: 0.12,
+            // 暗格要淡（接近底色），亮格才跳得出來；跟深色主題同樣的道理。
+            seg_off: hex(0xD6E1E7),
+            idle: hex(0x5C6C75),
+            scan_alpha: 0.0,
+            border_alpha: (0.55, 0.85),
+            glow_alpha: 0.0,
+            stale_alpha: 0.75,
+            text_gamma: 0.5,
         }
     } else {
         Theme {
@@ -87,6 +94,8 @@ pub fn theme(light: bool) -> Theme {
             scan_alpha: 0.02,
             border_alpha: (0.22, 0.55),
             glow_alpha: 0.22,
+            stale_alpha: 0.55,
+            text_gamma: 0.7,
         }
     }
 }
@@ -284,6 +293,7 @@ fn rrect_coverage(px: f32, py: f32, x: f32, y: f32, w: f32, h: f32, r: f32) -> f
 struct TextMask {
     dc: HDC,
     font: HFONT,
+    gamma: f32,
 }
 
 impl TextMask {
@@ -296,7 +306,13 @@ impl TextMask {
             ANTIALIASED_QUALITY as u32, (DEFAULT_PITCH | FF_DONTCARE) as u32, face.as_ptr(),
         );
         SelectObject(dc, font);
-        TextMask { dc, font }
+        TextMask { dc, font, gamma: 0.7 }
+    }
+
+    /// 依主題調整筆畫粗細（見 `Theme::text_gamma`）。
+    fn gamma(mut self, g: f32) -> Self {
+        self.gamma = g;
+        self
     }
 
     unsafe fn measure(&self, s: &str) -> (i32, i32) {
@@ -369,7 +385,7 @@ impl TextMask {
                 let p = data[(yy * tw + xx) as usize];
                 let cov = (p[0] as f32 + p[1] as f32 + p[2] as f32) / (3.0 * 255.0);
                 // 小字的灰階反鋸齒邊緣偏淡，加一點 gamma 讓筆畫實一點。
-                cv.blend(x + xx, y + yy, c, cov.powf(0.7) * alpha);
+                cv.blend(x + xx, y + yy, c, cov.powf(self.gamma) * alpha);
             }
         }
         SelectObject(self.dc, old);
@@ -413,10 +429,11 @@ pub fn render(m: &Model, h: i32, scale: f32) -> Frame {
     let f = |v: f32| v * scale;
     let th = theme(m.light);
     unsafe {
-        let name_font = TextMask::new(s(9.5), 600, "Bahnschrift");
-        let hint_font = TextMask::new(s(11.5), 600, "Microsoft JhengHei UI");
-        let label_font = TextMask::new(s(10.0), 600, "Cascadia Mono");
-        let value_font = TextMask::new(s(11.0), 700, "Cascadia Mono");
+        let g = th.text_gamma;
+        let name_font = TextMask::new(s(9.5), 600, "Bahnschrift").gamma(g);
+        let hint_font = TextMask::new(s(11.5), 600, "Microsoft JhengHei UI").gamma(g);
+        let label_font = TextMask::new(s(10.0), 600, "Cascadia Mono").gamma(g);
+        let value_font = TextMask::new(s(11.0), 700, "Cascadia Mono").gamma(g);
 
         let pad_x = s(8.0);
         let dot_gap = s(4.0);
@@ -478,7 +495,7 @@ pub fn render(m: &Model, h: i32, scale: f32) -> Frame {
         let radius = f(5.0);
         if !m.dark {
             // 淺色工作列：外圈淡陰影。
-            cv.rrect_stroke(px0, py0, pw, ph, radius, f(2.0), hex(0x000000), 0.10);
+            cv.rrect_stroke(px0, py0, pw, ph, radius, f(2.0), hex(0x000000), 0.14);
         }
         cv.rrect(px0, py0, pw, ph, radius, th.panel, th.panel_alpha, Some(th.panel_top));
         // 掃描線。
@@ -522,13 +539,13 @@ pub fn render(m: &Model, h: i32, scale: f32) -> Frame {
                 }
                 x += sep_gap * 2 + 1;
             }
-            let a = if b.stale { STALE } else { 1.0 };
+            let a = if b.stale { th.stale_alpha } else { 1.0 };
             if lay.banner {
                 // 尚未設定或初始檢查中的橫幅樣式：狀態燈＋中文提示，不畫空的進度條。
                 let dc = if b.stale { th.idle } else { th.warn };
                 let dcx = x as f32 + dot_r;
                 let dcy = mid as f32;
-                if !b.stale {
+                if !b.stale && !m.light {
                     cv.glow(dcx - dot_r, dcy - dot_r, dot_r * 2.0, dot_r * 2.0, f(4.0), dc, 0.40);
                 }
                 cv.circle(dcx, dcy, dot_r, dc, 1.0);
@@ -548,6 +565,8 @@ pub fn render(m: &Model, h: i32, scale: f32) -> Frame {
                         let p = icon.px[(yy * icon.size + xx) as usize];
                         let c = if b.stale {
                             let l = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+                            // 淺色面板上白色的圖示轉灰階後會跟底色混在一起，壓暗一點。
+                            let l = if m.light { l * 0.62 } else { l };
                             Rgb(l, l, l)
                         } else {
                             Rgb(p[0], p[1], p[2])
@@ -558,14 +577,14 @@ pub fn render(m: &Model, h: i32, scale: f32) -> Frame {
                 let lr = f(2.6);
                 let (lx, ly) = ((x + icon.size) as f32 - lr * 0.4, (iy + icon.size) as f32 - lr * 0.4);
                 cv.circle(lx, ly, lr + f(1.2), th.panel_top, 1.0);
-                if !b.stale {
+                if !b.stale && !m.light {
                     cv.glow(lx - lr, ly - lr, lr * 2.0, lr * 2.0, f(4.0), dc, 0.35);
                 }
                 cv.circle(lx, ly, lr, dc, 1.0);
             } else {
                 let dcx = x as f32 + dot_r;
                 let dcy = mid as f32;
-                if !b.stale {
+                if !b.stale && !m.light {
                     cv.glow(dcx - dot_r, dcy - dot_r, dot_r * 2.0, dot_r * 2.0, f(4.0), dc, 0.35);
                 }
                 cv.circle(dcx, dcy, dot_r, dc, 1.0);
@@ -589,7 +608,7 @@ pub fn render(m: &Model, h: i32, scale: f32) -> Frame {
                 for k in 0..SEGMENTS {
                     let sx = bx + k * (seg_w + seg_gap);
                     if k < lit {
-                        if !b.stale {
+                        if !b.stale && th.glow_alpha > 0.0 {
                             cv.glow(sx as f32, by as f32, seg_w as f32, seg_h as f32, f(3.0), color, th.glow_alpha);
                         }
                         cv.fill(sx, by, seg_w, seg_h, color, a);
@@ -641,8 +660,8 @@ pub fn tooltip(lines: &[TipLine], scale: f32, light: bool) -> (Frame, i32) {
     let f = |v: f32| v * scale;
     let th = theme(light);
     unsafe {
-        let body = TextMask::new(s(13.0), 400, "Microsoft JhengHei UI");
-        let head = TextMask::new(s(13.0), 700, "Microsoft JhengHei UI");
+        let body = TextMask::new(s(13.0), 400, "Microsoft JhengHei UI").gamma(th.text_gamma);
+        let head = TextMask::new(s(13.0), 700, "Microsoft JhengHei UI").gamma(th.text_gamma);
         // 標題用比主題色淡一點的青色，比較好讀。
         let head_c = if light { hex(0x07657F) } else { hex(0x8FE8FF) };
         let (pad_x, pad_y) = (s(14.0), s(10.0));
@@ -1347,7 +1366,7 @@ mod tests {
             Block { provider: Some(Provider::Antigravity), name: "AGY".into(), rows: vec![row("5H", 23.0), row("7D", 51.0)], stale: true },
         ];
         for (light, dark_bar, bg, name) in [(false, true, [0x1C, 0x1C, 0x1C], "dark"), (true, false, [0xEE, 0xEE, 0xEE], "light")] {
-            for scale in [1.0f32, 1.5] {
+            for scale in [1.0f32, 1.25, 1.5] {
                 let h = (40.0 * scale) as i32;
                 let m = Model { blocks: blocks.clone(), dark: dark_bar, light, hover: false, show_remaining: false };
                 let f = render(&m, h, scale);

@@ -180,6 +180,29 @@ fn brighten_if_dark(px: &mut [[f32; 4]]) {
     }
 }
 
+/// 淺色面板上，單色、偏淡又沒有白色部分的圖示（例如小尺寸的 Codex 是一片灰）幾乎看不見，
+/// 整體壓暗到接近深灰。有白色部分的單色圖示（GitHub 的黑底白貓）不動，免得白色部分被吃掉。
+fn darken_if_pale(px: &mut [[f32; 4]]) {
+    let (mut lum, mut sat, mut white, mut n) = (0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    for p in px.iter().filter(|p| p[3] > 0.5) {
+        let l = 0.2126 * p[0] + 0.7152 * p[1] + 0.0722 * p[2];
+        lum += l;
+        sat += p[0].max(p[1]).max(p[2]) - p[0].min(p[1]).min(p[2]);
+        if l > 0.8 {
+            white += 1.0;
+        }
+        n += 1.0;
+    }
+    if n > 0.0 && sat / n < 0.08 && lum / n > 0.3 && white / n < 0.1 {
+        let k = 0.18 / (lum / n);
+        for p in px.iter_mut() {
+            p[0] *= k;
+            p[1] *= k;
+            p[2] *= k;
+        }
+    }
+}
+
 fn load(p: Provider, size: i32, light: bool) -> Option<Icon> {
     for path in candidates(p) {
         unsafe {
@@ -193,8 +216,10 @@ fn load(p: Provider, size: i32, light: bool) -> Option<Icon> {
             DestroyIcon(icon);
             if let Some(mut px) = px {
                 if px.iter().any(|p| p[3] > 0.1) {
-                    // 淺色面板上原本的圖示就看得清楚，只有深色面板要把灰暗的圖示調亮。
-                    if !light {
+                    // 深色面板把灰暗的單色圖示調亮；淺色面板把偏淡的單色圖示壓暗。
+                    if light {
+                        darken_if_pale(&mut px);
+                    } else {
                         brighten_if_dark(&mut px);
                     }
                     return Some(Icon { size, px });
@@ -237,4 +262,5 @@ mod tests {
         }
     }
 }
+
 
