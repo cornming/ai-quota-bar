@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 const USAGE_URL: &str = "https://gemini.google.com/usage";
 const ROTATE_COOKIES_URL: &str =
     "https://accounts.google.com/RotateCookiesPage?og_pid=1&rot=3&origin=https%3A%2F%2Fgemini.google.com";
-const EXECUTE_QUERY_FULL_PATH: &str = "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?query_signature=2%2FdWbCvkVB0X16r9NPnxifeOAAqdCqMf0xeWvau9yPy7g%3D&variables=%7B%22g1Request%22%3A%7B%22entrypoints%22%3A%5B%22GEMINI_USAGE_SETTINGS_UPGRADE_BANNER%22%5D%7D%2C%22workspaceRequest%22%3A%7B%22recommendationsForSurfaceRequests%22%3A%5B%5D%7D%7D";
+const EXECUTE_QUERY_FULL_PATH: &str = "/_/BardChatUi/graphql/schemas/GEMINI_WEB_GRAPHQL/executeQuery?query_signature=2%2F5lDNmBrHIZkSoin7wYb4bP%2FSTTnKMgWgTsrorauoKeg%3D&variables=%7B%22g1Request%22%3A%7B%22entrypoints%22%3A%5B%22GEMINI_USAGE_SETTINGS_UPGRADE_BANNER%22%5D%7D%2C%22includeUsageLimits%22%3Atrue%2C%22workspaceRequest%22%3A%7B%22recommendationsForSurfaceRequests%22%3A%5B%5D%7D%7D";
 
 const MAX_WS_PAYLOAD: usize = 8 * 1024 * 1024;
 
@@ -678,6 +678,9 @@ fn handle_http_result(status: u32, body: &str) -> Option<Result<Quota, FetchErro
         Parsed::NoWindows => Some(Err(FetchError::Other(
             "Gemini 沒有回報額度（此 Google 帳號可能沒有用量上限資料）".into(),
         ))),
+        Parsed::SchemaChanged => Some(Err(FetchError::Other(
+            "Gemini 查詢介面已變更，請更新 ai-quota-bar".into(),
+        ))),
         Parsed::Invalid => Some(Err(FetchError::Other("Gemini 回應格式無法辨識".into()))),
         Parsed::Unrelated => None,
     }
@@ -688,6 +691,7 @@ enum Parsed {
     Quota(Quota),
     SignedOut,
     NoWindows,
+    SchemaChanged,
     Unrelated,
     Invalid,
 }
@@ -695,6 +699,17 @@ enum Parsed {
 fn strip_xssi(body: &str) -> &str {
     let s = body.trim_start();
     s.strip_prefix(")]}'").map(str::trim_start).unwrap_or(s)
+}
+
+fn has_validation_error(items: &[Value]) -> bool {
+    items.iter().any(|item| {
+        item.get("errors")
+            .and_then(|e| e.as_array())
+            .is_some_and(|errs| {
+                errs.iter()
+                    .any(|err| err["errorType"].as_str() == Some("VALIDATION_ERROR"))
+            })
+    })
 }
 
 fn classify_graphql_body(body: &str) -> Parsed {
@@ -710,13 +725,29 @@ fn classify_graphql_body(body: &str) -> Parsed {
         .filter_map(|item| item.get("data").and_then(|d| d.as_object()))
         .find(|obj| obj.contains_key("viewer"))
     else {
+        if has_validation_error(&items) {
+            return Parsed::SchemaChanged;
+        }
         return Parsed::Unrelated;
     };
     let viewer = &data["viewer"];
     if viewer.is_null() {
         return Parsed::SignedOut;
     }
-    let Some(usage) = viewer.get("rpcs").and_then(|r| r.get("getUsageInfo")) else {
+    if viewer["status"]["rejectionReason"].as_str() == Some("UNAUTHENTICATED") {
+        return Parsed::SignedOut;
+    }
+    let usage = viewer
+        .get("if_can_see_usage_limits")
+        .and_then(|v| v.get("rpcs"))
+        .and_then(|r| r.get("getUsageInfo"))
+        .or_else(|| viewer.get("rpcs").and_then(|r| r.get("getUsageInfo")));
+    let Some(usage) = usage else {
+        if viewer["status"]["featureGates"]["canSeeUsageLimits"].as_bool() == Some(false)
+            && viewer.get("if_can_see_usage_limits").is_some_and(Value::is_null)
+        {
+            return Parsed::NoWindows;
+        }
         return Parsed::Invalid;
     };
     if usage.is_null() {
@@ -765,6 +796,9 @@ pub fn parse_gemini(body: &str) -> Result<Quota, FetchError> {
         Parsed::SignedOut => Err(FetchError::LoginExpired("Gemini 登入已過期，請重新登入".into())),
         Parsed::NoWindows => Err(FetchError::Other(
             "Gemini 沒有回報額度（此 Google 帳號可能沒有用量上限資料）".into(),
+        )),
+        Parsed::SchemaChanged => Err(FetchError::Other(
+            "Gemini 查詢介面已變更，請更新 ai-quota-bar".into(),
         )),
         Parsed::Unrelated | Parsed::Invalid => Err(FetchError::Other("Gemini 回應格式無法辨識".into())),
     }
@@ -858,6 +892,94 @@ mod tests {
         let body = r#"[{"data":{"otherField":{"ok":true}}}]"#;
         assert_eq!(classify_graphql_body(body), Parsed::Unrelated);
         assert!(matches!(parse_gemini(body), Err(FetchError::Other(_))));
+    }
+
+    #[test]
+    fn parses_usage_under_if_can_see_usage_limits() {
+        let body = r#"[{
+            "data": {
+                "viewer": {
+                    "status": {
+                        "rejectionReason": null,
+                        "featureGates": { "canSeeUsageLimits": true }
+                    },
+                    "if_can_see_usage_limits": {
+                        "rpcs": {
+                            "getUsageInfo": {
+                                "subscriptionTier": "TIER1",
+                                "pools": [
+                                    {
+                                        "poolType": "GXU_FIVE_HOURLY",
+                                        "percentageUsed": 0.01,
+                                        "gxu": { "windowRefreshesAt": "2026-12-09T05:47:50.622324Z" }
+                                    },
+                                    {
+                                        "poolType": "GXU_WEEKLY",
+                                        "percentageUsed": 0.02406215,
+                                        "gxu": { "windowRefreshesAt": "2026-12-09T12:47:50.622395Z" }
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            }
+        }]"#;
+        let q = parse_gemini(body).unwrap();
+        assert_eq!(q.plan.as_deref(), Some("Pro"));
+        assert_eq!(q.windows.len(), 2);
+        assert_eq!(q.windows[0].short, "5H");
+        assert!((q.windows[0].used - 1.0).abs() < 1e-6);
+        assert!(q.windows[0].resets_at.is_some());
+        assert_eq!(q.windows[1].short, "7D");
+        assert!((q.windows[1].used - 2.406215).abs() < 1e-6);
+        assert!(q.windows[1].resets_at.is_some());
+    }
+
+    #[test]
+    fn unauthenticated_status_is_login_expired() {
+        let body = r#"[{
+            "data": {
+                "viewer": {
+                    "status": { "rejectionReason": "UNAUTHENTICATED" },
+                    "if_can_see_usage_limits": { "rpcs": { "getUsageInfo": null } }
+                }
+            }
+        }]"#;
+        assert!(matches!(parse_gemini(body), Err(FetchError::LoginExpired(_))));
+    }
+
+    #[test]
+    fn cannot_see_usage_limits_returns_no_windows() {
+        let body = r#"[{
+            "data": {
+                "viewer": {
+                    "status": {
+                        "rejectionReason": null,
+                        "featureGates": { "canSeeUsageLimits": false }
+                    },
+                    "if_can_see_usage_limits": null
+                }
+            }
+        }]"#;
+        assert_eq!(classify_graphql_body(body), Parsed::NoWindows);
+    }
+
+    #[test]
+    fn graphql_validation_error_reports_schema_changed() {
+        let body = r#"[{
+            "data": null,
+            "errors": [{
+                "message": "field does not exist: ViewerRpcs.getUserStatus",
+                "errorType": "VALIDATION_ERROR"
+            }],
+            "path": []
+        }]"#;
+        assert_eq!(classify_graphql_body(body), Parsed::SchemaChanged);
+        match parse_gemini(body) {
+            Err(FetchError::Other(msg)) => assert!(msg.contains("查詢介面已變更"), "got: {msg}"),
+            other => panic!("unexpected: {other:?}"),
+        }
     }
 
     #[test]
