@@ -60,6 +60,7 @@ const CMD_OPEN_SETUP: usize = 24;
 const CMD_UPDATE: usize = 25;
 const CMD_OPEN_GEMINI: usize = 26;
 const CMD_LOGIN_GEMINI: usize = 27;
+const CMD_OPEN_REPO: usize = 28;
 const CMD_THEME_BASE: usize = 300;
 const THEME_NAMES: [&str; 3] = ["跟隨系統", "深色", "淺色"];
 const WM_APP_TRAY: u32 = WM_APP + 2;
@@ -1195,6 +1196,7 @@ unsafe fn show_menu() {
     add(CMD_OPEN_CLAUDE, "開啟 Claude 用量頁面", false);
     add(CMD_OPEN_GEMINI, "開啟 Gemini 用量頁面", false);
     add(CMD_LOGIN_GEMINI, "登入 Gemini 帳號…", false);
+    add(CMD_OPEN_REPO, "開啟 GitHub 專案頁面", false);
     add(CMD_AUTOSTART, "開機時自動啟動", reg_has_value(REG_RUN, RUN_NAME));
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     add(CMD_EXIT, "結束", false);
@@ -1216,6 +1218,9 @@ unsafe fn show_menu() {
         }
         CMD_OPEN_GEMINI => {
             ShellExecuteW(null_mut(), w!("open"), w!("https://gemini.google.com/usage"), null(), null(), SW_SHOWNORMAL);
+        }
+        CMD_OPEN_REPO => {
+            ShellExecuteW(null_mut(), w!("open"), w!("https://github.com/cornming/ai-quota-bar"), null(), null(), SW_SHOWNORMAL);
         }
         CMD_LOGIN_GEMINI => {
             let idx = Provider::Gemini.index();
