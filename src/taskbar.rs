@@ -13,6 +13,9 @@ use windows_sys::w;
 /// 副螢幕工作列右側保留給時鐘的寬度（96 DPI 下的像素，與 BatteryCPUMonitor 相同）。
 pub const SECONDARY_CLOCK_RESERVE: i32 = 130;
 
+/// 觸發「小螢幕自動精簡」的工作列邏輯寬度上限（96 DPI 下的像素）。
+pub const COMPACT_LOGICAL_WIDTH: i32 = 1600;
+
 /// 工作列上屬於 Windows 自己、不用避開的子視窗。
 const SYSTEM_CLASSES: [&str; 9] = [
     "Windows.UI.Composition.DesktopWindowContentBridge",
@@ -89,34 +92,56 @@ pub fn screens() -> Vec<Screen> {
     out
 }
 
-/// 依設定的裝置名稱找工作列；沒設定、螢幕拔掉或那個螢幕沒有工作列時用主螢幕。
-pub fn find(device: Option<&str>) -> Option<Screen> {
+/// 依設定的裝置名稱找工作列，並回傳目前共有幾個工作列螢幕；
+/// 沒設定、螢幕拔掉或那個螢幕沒有工作列時改用主螢幕。
+pub fn find_with_count(device: Option<&str>) -> Option<(Screen, usize)> {
     let all = screens();
-    device
+    let count = all.len();
+    let chosen = device
         .and_then(|d| all.iter().find(|s| s.device == d).cloned())
         .or_else(|| all.iter().find(|s| s.primary).cloned())
-        .or_else(|| all.first().cloned())
+        .or_else(|| all.first().cloned())?;
+    Some((chosen, count))
+}
+
+/// 依設定的裝置名稱找工作列；沒設定、螢幕拔掉或那個螢幕沒有工作列時用主螢幕。
+pub fn find(device: Option<&str>) -> Option<Screen> {
+    find_with_count(device).map(|(s, _)| s)
+}
+
+/// 是否應進入工作列精簡模式（只剩單螢幕，或目前工作列邏輯寬度 ≤ `COMPACT_LOGICAL_WIDTH`）。
+pub fn should_compact(auto_compact: bool, screen_count: usize, taskbar_width_px: i32, scale: f32) -> bool {
+    if !auto_compact {
+        return false;
+    }
+    let logical_w = (taskbar_width_px as f32 / scale.max(1.0)).round() as i32;
+    screen_count <= 1 || (logical_w > 0 && logical_w <= COMPACT_LOGICAL_WIDTH)
 }
 
 /// 小工具右緣最多能到哪裡（螢幕座標）。
 ///
-/// 只看工作列右半邊的子視窗：系統匣、時鐘按鈕、其他程式嵌進來的小工具，取最左邊的那個；
+/// 會避開所有右緣進入工作列右半邊的非全寬子視窗（包含系統匣、時鐘與寬度跨過中線的另一條工作列小工具）；
 /// 都沒有時（副螢幕）保留 `reserve` 給時鐘。
-pub fn right_limit(tb_left: i32, tb_right: i32, obstacles: &[i32], reserve: i32) -> i32 {
+pub fn right_limit(tb_left: i32, tb_right: i32, obstacles: &[(i32, i32)], reserve: i32) -> i32 {
+    let total = tb_right - tb_left;
     let mid = (tb_left + tb_right) / 2;
     obstacles
         .iter()
         .copied()
-        .filter(|&l| l > mid && l < tb_right)
+        .filter(|&(l, r)| {
+            let w = r - l;
+            w > 0 && w < total * 9 / 10 && r > mid && l < tb_right
+        })
+        .map(|(l, _)| l.max(tb_left))
         .min()
         .unwrap_or(tb_right - reserve)
 }
 
-/// 工作列右半邊需要避開的子視窗左緣（螢幕座標）。
-pub fn obstacles(taskbar: HWND) -> Vec<i32> {
+/// 工作列需要避開的子視窗左右緣（螢幕座標）。
+pub fn obstacles(taskbar: HWND) -> Vec<(i32, i32)> {
     struct Ctx {
         parent: HWND,
-        lefts: Vec<i32>,
+        rects: Vec<(i32, i32)>,
     }
     unsafe extern "system" fn cb(h: HWND, lp: LPARAM) -> BOOL {
         let ctx = &mut *(lp as *mut Ctx);
@@ -125,15 +150,15 @@ pub fn obstacles(taskbar: HWND) -> Vec<i32> {
             if !SYSTEM_CLASSES.contains(&cls.as_str()) {
                 let mut r: RECT = std::mem::zeroed();
                 if GetWindowRect(h, &mut r) != 0 && r.right > r.left {
-                    ctx.lefts.push(r.left);
+                    ctx.rects.push((r.left, r.right));
                 }
             }
         }
         1
     }
-    let mut ctx = Ctx { parent: taskbar, lefts: Vec::new() };
+    let mut ctx = Ctx { parent: taskbar, rects: Vec::new() };
     unsafe { EnumChildWindows(taskbar, Some(cb), &mut ctx as *mut Ctx as LPARAM) };
-    ctx.lefts
+    ctx.rects
 }
 
 /// 選單上顯示的螢幕名稱。
@@ -148,14 +173,28 @@ mod tests {
 
     #[test]
     fn primary_uses_tray() {
-        // 系統匣在 1535，左半邊的東西不算。
-        assert_eq!(right_limit(0, 1920, &[1535, 50, 300], 130), 1535);
+        // 系統匣在 1535..1920，完全在左半邊（50..300）的元件不算障礙物。
+        assert_eq!(right_limit(0, 1920, &[(1535, 1920), (50, 300)], 130), 1535);
+    }
+
+    #[test]
+    fn avoids_wide_widget_crossing_midpoint_and_ignores_full_bar_overlay() {
+        // 跨過螢幕中線 960 的寬小工具（820..1530）必須被避讓；幾乎全寬的背景覆蓋視窗（0..1920）會被忽略。
+        assert_eq!(right_limit(0, 1920, &[(0, 1920), (820, 1530), (1535, 1920)], 130), 820);
     }
 
     #[test]
     fn secondary_avoids_other_widget_and_clock() {
-        // 副螢幕：已有別的小工具在 4405，時鐘預留 130。
-        assert_eq!(right_limit(2400, 5600, &[4405], 130), 4405);
+        // 副螢幕：已有別的小工具在 4405..4900，時鐘預留 130。
+        assert_eq!(right_limit(2400, 5600, &[(4405, 4900)], 130), 4405);
         assert_eq!(right_limit(2400, 5600, &[], 130), 5470);
+    }
+
+    #[test]
+    fn compact_mode_triggers_on_single_or_narrow_screen() {
+        assert!(!should_compact(false, 1, 1920, 1.25));
+        assert!(should_compact(true, 1, 2560, 1.0));
+        assert!(should_compact(true, 2, 1920, 1.25)); // 邏輯寬度 1536 <= 1600
+        assert!(!should_compact(true, 2, 2560, 1.0)); // 邏輯寬度 2560 > 1600
     }
 }

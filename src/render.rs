@@ -138,6 +138,8 @@ pub struct Model {
     pub hover: bool,
     /// 顯示剩餘百分比（進度條也改成剩下多少），顏色仍依已用程度。
     pub show_remaining: bool,
+    /// 精簡模式（小螢幕自動縮減寬度：省略 LED 分段條並收緊間距）。
+    pub compact: bool,
 }
 
 #[derive(Clone)]
@@ -435,19 +437,19 @@ pub fn render(m: &Model, h: i32, scale: f32) -> Frame {
         let label_font = TextMask::new(s(10.0), 600, "Cascadia Mono").gamma(g);
         let value_font = TextMask::new(s(11.0), 700, "Cascadia Mono").gamma(g);
 
-        let pad_x = s(8.0);
+        let pad_x = s(if m.compact { 5.0 } else { 8.0 });
         let dot_gap = s(4.0);
-        let name_gap = s(6.0);
-        let sep_gap = s(5.0);
+        let name_gap = s(if m.compact { 4.0 } else { 6.0 });
+        let sep_gap = s(if m.compact { 3.0 } else { 5.0 });
         let seg_w = s(2.0).max(2);
         let seg_gap = s(1.0).max(1);
         let seg_h = s(6.0).max(3);
-        let bar_w = SEGMENTS * seg_w + (SEGMENTS - 1) * seg_gap;
-        let col_gap = s(3.0);
+        let bar_w = if m.compact { 0 } else { SEGMENTS * seg_w + (SEGMENTS - 1) * seg_gap };
+        let col_gap = s(if m.compact { 2.0 } else { 3.0 });
         let dot_r = f(2.5);
 
         let value_w = value_font.measure("100%").0;
-        let icon_size = s(18.0).min(h - s(12.0)).max(12);
+        let icon_size = s(if m.compact { 15.0 } else { 18.0 }).min(h - s(12.0)).max(12);
         let dot_w = (dot_r * 2.0).ceil() as i32;
         struct Lay {
             icon: Option<std::rc::Rc<crate::icons::Icon>>,
@@ -480,6 +482,8 @@ pub fn render(m: &Model, h: i32, scale: f32) -> Frame {
         let block_w = |l: &Lay| {
             if l.banner {
                 l.head_w
+            } else if m.compact {
+                l.head_w + name_gap + l.label_w + col_gap + value_w
             } else {
                 l.head_w + name_gap + l.label_w + col_gap + bar_w + col_gap + value_w
             }
@@ -599,29 +603,34 @@ pub fn render(m: &Model, h: i32, scale: f32) -> Frame {
                 let rc = first_center + row_pitch * ri as i32;
                 let base = rc + value_asc / 2 - s(1.0);
                 label_font.draw(&mut cv, &r.label, cx, base, th.label, a);
-                // LED 分段條。
-                let bx = cx + lay.label_w + col_gap;
-                let by = rc - seg_h / 2;
                 let shown = r.used.map(|u| if m.show_remaining { 100.0 - u.clamp(0.0, 100.0) } else { u.clamp(0.0, 100.0) });
-                let lit = shown.map_or(0, |v| ((v / 100.0) * SEGMENTS as f64).ceil() as i32);
-                let color = r.used.map_or(th.idle, |u| level_color(&th, u));
-                for k in 0..SEGMENTS {
-                    let sx = bx + k * (seg_w + seg_gap);
-                    if k < lit {
-                        if !b.stale && th.glow_alpha > 0.0 {
-                            cv.glow(sx as f32, by as f32, seg_w as f32, seg_h as f32, f(3.0), color, th.glow_alpha);
-                        }
-                        cv.fill(sx, by, seg_w, seg_h, color, a);
-                    } else {
-                        cv.fill(sx, by, seg_w, seg_h, th.seg_off, a);
-                    }
-                }
                 let vt = value_text(shown);
                 let vcol = match r.used {
                     Some(u) if level(u) != Level::Normal => level_color(&th, u),
                     _ => th.value,
                 };
-                let vx = bx + bar_w + col_gap + value_w - value_font.measure(&vt).0;
+                let right_edge = if m.compact {
+                    cx + lay.label_w + col_gap + value_w
+                } else {
+                    // LED 分段條。
+                    let bx = cx + lay.label_w + col_gap;
+                    let by = rc - seg_h / 2;
+                    let lit = shown.map_or(0, |v| ((v / 100.0) * SEGMENTS as f64).ceil() as i32);
+                    let color = r.used.map_or(th.idle, |u| level_color(&th, u));
+                    for k in 0..SEGMENTS {
+                        let sx = bx + k * (seg_w + seg_gap);
+                        if k < lit {
+                            if !b.stale && th.glow_alpha > 0.0 {
+                                cv.glow(sx as f32, by as f32, seg_w as f32, seg_h as f32, f(3.0), color, th.glow_alpha);
+                            }
+                            cv.fill(sx, by, seg_w, seg_h, color, a);
+                        } else {
+                            cv.fill(sx, by, seg_w, seg_h, th.seg_off, a);
+                        }
+                    }
+                    bx + bar_w + col_gap + value_w
+                };
+                let vx = right_edge - value_font.measure(&vt).0;
                 value_font.draw(&mut cv, &vt, vx, base, vcol, a);
             }
             x += block_w(lay);
@@ -1259,10 +1268,25 @@ mod tests {
             light: false,
             hover: false,
             show_remaining: false,
+            compact: false,
         };
         let f = render(&m, 40, 1.0);
         assert!(f.w > 90 && f.w < 220, "橫幅寬度應緊湊，實際 {}", f.w);
         assert_eq!(f.h, 40);
+    }
+
+    #[test]
+    fn compact_mode_is_noticeably_narrower_than_full() {
+        let row = |l: &str, u: f64| Row { label: l.into(), used: Some(u) };
+        let blocks = vec![
+            Block { provider: None, name: "CLAUDE".into(), rows: vec![row("5H", 36.0), row("7D", 78.0)], stale: false },
+            Block { provider: None, name: "CODEX".into(), rows: vec![row("5H", 12.0), row("7D", 35.0)], stale: false },
+            Block { provider: None, name: "COPILOT".into(), rows: vec![row("PREM", 63.0)], stale: false },
+        ];
+        let full = render(&Model { blocks: blocks.clone(), dark: true, light: false, hover: false, show_remaining: false, compact: false }, 48, 1.25);
+        let compact = render(&Model { blocks, dark: true, light: false, hover: false, show_remaining: false, compact: true }, 48, 1.25);
+        assert_eq!(full.h, compact.h);
+        assert!(compact.w < full.w - 40, "精簡模式應明顯變窄：full={}, compact={}", full.w, compact.w);
     }
 
     #[test]
@@ -1368,7 +1392,7 @@ mod tests {
         for (light, dark_bar, bg, name) in [(false, true, [0x1C, 0x1C, 0x1C], "dark"), (true, false, [0xEE, 0xEE, 0xEE], "light")] {
             for scale in [1.0f32, 1.25, 1.5] {
                 let h = (40.0 * scale) as i32;
-                let m = Model { blocks: blocks.clone(), dark: dark_bar, light, hover: false, show_remaining: false };
+                let m = Model { blocks: blocks.clone(), dark: dark_bar, light, hover: false, show_remaining: false, compact: false };
                 let f = render(&m, h, scale);
                 let (w, h) = (f.w + 20, f.h);
                 let mut out = Vec::new();
@@ -1443,7 +1467,7 @@ mod tests {
         for (light, name) in [(false, "dark"), (true, "light")] {
             let tip_scale: f32 = std::env::var("TIP_SCALE").ok().and_then(|v| v.parse().ok()).unwrap_or(scale);
             save(&tooltip(&tip, tip_scale, light).0, &format!("tip-{name}"));
-            let m = Model { blocks: blocks.clone(), dark: !light, light, hover: true, show_remaining: false };
+            let m = Model { blocks: blocks.clone(), dark: !light, light, hover: true, show_remaining: false, compact: false };
             let f = render(&m, (40.0 * scale).round() as i32, scale);
             save(&f, &format!("cover-{name}"));
             save(&sheen(&f, 0.42, scale, light), &format!("cover-{name}-sheen"));

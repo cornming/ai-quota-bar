@@ -61,6 +61,8 @@ const CMD_UPDATE: usize = 25;
 const CMD_OPEN_GEMINI: usize = 26;
 const CMD_LOGIN_GEMINI: usize = 27;
 const CMD_OPEN_REPO: usize = 28;
+const CMD_RESTART: usize = 29;
+const CMD_AUTO_COMPACT: usize = 31;
 const CMD_THEME_BASE: usize = 300;
 const THEME_NAMES: [&str; 3] = ["跟隨系統", "深色", "淺色"];
 const WM_APP_TRAY: u32 = WM_APP + 2;
@@ -98,7 +100,7 @@ struct UpdateState {
     checking: bool,
     downloading: bool,
     last_error: Option<String>,
-    relaunch_exe: Option<std::path::PathBuf>,
+    relaunch: Option<(std::path::PathBuf, &'static str)>,
 }
 
 static UPDATE: Mutex<UpdateState> = Mutex::new(UpdateState {
@@ -106,7 +108,7 @@ static UPDATE: Mutex<UpdateState> = Mutex::new(UpdateState {
     checking: false,
     downloading: false,
     last_error: None,
-    relaunch_exe: None,
+    relaunch: None,
 });
 
 fn post_ui(msg: u32, wp: usize) {
@@ -330,6 +332,8 @@ struct Ui {
     widget_hidden: bool,
     /// 顯示剩餘百分比而不是已用。
     show_remaining: bool,
+    /// 小螢幕自動精簡（單螢幕或窄工作列時省略進度條並收緊間距）。
+    auto_compact: bool,
     /// 主題：0 跟隨系統、1 深色、2 淺色。
     theme: u32,
     /// 本次啟動是否已檢查過「四家全都沒環境就自動跳設定精靈」。
@@ -531,7 +535,7 @@ fn tooltip_text() -> String {
 
 // ---------- 工作列上的內容 ----------
 
-fn build_model(dark: bool, light: bool, hover: bool, show_remaining: bool) -> render::Model {
+fn build_model(dark: bool, light: bool, hover: bool, show_remaining: bool, compact: bool) -> render::Model {
     let mut blocks = Vec::new();
     for p in ALL {
         if HIDDEN[p.index()].load(Ordering::Relaxed) {
@@ -583,7 +587,7 @@ fn build_model(dark: bool, light: bool, hover: bool, show_remaining: bool) -> re
             });
         }
     }
-    render::Model { blocks, dark, light, hover, show_remaining }
+    render::Model { blocks, dark, light, hover, show_remaining, compact }
 }
 
 pub(crate) unsafe fn present(widget: HWND, f: &render::Frame) {
@@ -704,7 +708,7 @@ fn ensure_widget() {
             hide_tip();
             return;
         }
-        let Some(screen) = taskbar::find(with(|u| u.monitor.clone()).as_deref()) else {
+        let Some((screen, screen_count)) = taskbar::find_with_count(with(|u| u.monitor.clone()).as_deref()) else {
             return;
         };
         let taskbar = screen.taskbar;
@@ -747,14 +751,15 @@ fn ensure_widget() {
         let dpi = GetDpiForWindow(taskbar).max(96);
         let scale = dpi as f32 / 96.0;
 
-        let (dark, hover, show_remaining, theme) = with(|u| (u.dark, u.hover, u.show_remaining, u.theme));
+        let (dark, hover, show_remaining, auto_compact, theme) = with(|u| (u.dark, u.hover, u.show_remaining, u.auto_compact, u.theme));
         // 跟隨系統：工作列是淺色就用淺色面板。
         let light = match theme {
             1 => false,
             2 => true,
             _ => !dark,
         };
-        let model = build_model(dark, light, hover, show_remaining);
+        let compact = !vertical && taskbar::should_compact(auto_compact, screen_count, tb.right - tb.left, scale);
+        let model = build_model(dark, light, hover, show_remaining, compact);
         let key = (model.clone(), h, dpi);
         let needs = with(|u| u.rendered.as_ref() != Some(&key));
         let (mut w, mut wh) = with(|u| (u.pos.2, u.pos.3));
@@ -1019,7 +1024,7 @@ unsafe fn prompt_and_start_update() {
         Ok(exe) => {
             let mut u = UPDATE.lock().unwrap();
             u.downloading = false;
-            u.relaunch_exe = Some(exe);
+            u.relaunch = Some((exe, "--updated"));
             drop(u);
             post_ui(WM_APP_UPDATE_RESULT, 1);
         }
@@ -1170,6 +1175,7 @@ unsafe fn show_menu() {
     }
     let hidden_now = with(|u| u.widget_hidden);
     add(CMD_SHOW_REMAINING, "顯示剩餘百分比", with(|u| u.show_remaining));
+    add(CMD_AUTO_COMPACT, "小螢幕自動精簡", with(|u| u.auto_compact));
     let theme_now = with(|u| u.theme) as usize;
     let theme_menu = CreatePopupMenu();
     for (i, name) in THEME_NAMES.iter().enumerate() {
@@ -1180,7 +1186,7 @@ unsafe fn show_menu() {
     add(CMD_TOGGLE_WIDGET, if hidden_now { "顯示工作列小工具" } else { "隱藏工作列小工具" }, false);
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
     add(CMD_OPEN_SETUP, "環境設定…", false);
-    {
+    let downloading = {
         let u = UPDATE.lock().unwrap();
         if u.downloading {
             let tag = u.available.as_ref().map(|r| r.tag.as_str()).unwrap_or("新版本");
@@ -1192,13 +1198,19 @@ unsafe fn show_menu() {
         } else {
             add(CMD_UPDATE, "檢查更新", false);
         }
-    }
+        u.downloading
+    };
     add(CMD_OPEN_CLAUDE, "開啟 Claude 用量頁面", false);
     add(CMD_OPEN_GEMINI, "開啟 Gemini 用量頁面", false);
     add(CMD_LOGIN_GEMINI, "登入 Gemini 帳號…", false);
     add(CMD_OPEN_REPO, "開啟 GitHub 專案頁面", false);
     add(CMD_AUTOSTART, "開機時自動啟動", reg_has_value(REG_RUN, RUN_NAME));
     AppendMenuW(menu, MF_SEPARATOR, 0, null());
+    if downloading {
+        AppendMenuW(menu, MF_STRING | MF_GRAYED, CMD_RESTART, wide("重新啟動").as_ptr());
+    } else {
+        add(CMD_RESTART, "重新啟動", false);
+    }
     add(CMD_EXIT, "結束", false);
     let mut pt = POINT { x: 0, y: 0 };
     GetCursorPos(&mut pt);
@@ -1236,6 +1248,7 @@ unsafe fn show_menu() {
                 }
             }
         }
+        CMD_RESTART => restart_app(ctl),
         CMD_EXIT => {
             DestroyWindow(ctl);
         }
@@ -1256,6 +1269,14 @@ unsafe fn show_menu() {
                 u.show_remaining
             });
             reg_set_dword(REG_APP, "ShowRemaining", on as u32);
+            ensure_widget();
+        }
+        CMD_AUTO_COMPACT => {
+            let on = with(|u| {
+                u.auto_compact = !u.auto_compact;
+                u.auto_compact
+            });
+            reg_set_dword(REG_APP, "AutoCompact", on as u32);
             ensure_widget();
         }
         c if c >= CMD_MONITOR_BASE && c - CMD_MONITOR_BASE < screens.len() => {
@@ -1477,6 +1498,31 @@ fn dump(path: &str) {
     let _ = std::fs::write(path, tooltip_text());
 }
 
+/// 手動重新啟動：若沒有在下載更新，記下目前執行檔並走正常結束流程，釋放 Mutex 後再啟動新實例。
+unsafe fn restart_app(ctl: HWND) {
+    if UPDATE.lock().unwrap().downloading {
+        return;
+    }
+    match std::env::current_exe() {
+        Ok(exe) => {
+            UPDATE.lock().unwrap().relaunch = Some((exe, "--restarted"));
+            DestroyWindow(ctl);
+        }
+        Err(e) => {
+            MessageBoxW(
+                null_mut(),
+                wide(&format!("無法取得程式路徑，無法重新啟動：\n{e}")).as_ptr(),
+                wide("AI Quota Bar").as_ptr(),
+                MB_OK | MB_ICONWARNING | MB_SETFOREGROUND | MB_TOPMOST,
+            );
+        }
+    }
+}
+
+fn should_wait_mutex(args: &[String]) -> bool {
+    args.iter().any(|a| a == "--updated" || a == "--restarted")
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     #[cfg(debug_assertions)]
@@ -1489,12 +1535,12 @@ fn main() {
         return;
     }
     let open_setup_arg = args.iter().any(|a| a == "--setup");
-    let updated_arg = args.iter().any(|a| a == "--updated");
+    let wait_mutex = should_wait_mutex(&args);
     updater::cleanup_old_exe();
     unsafe {
-        // 剛更新完重啟時，舊程序可能還在結束中，稍等它釋放單實例 Mutex。
+        // 剛更新或重啟時，舊程序可能還在結束中，稍等它釋放單實例 Mutex。
         let mut mutex = null_mut();
-        for attempt in 0..if updated_arg { 50 } else { 1 } {
+        for attempt in 0..if wait_mutex { 50 } else { 1 } {
             if attempt > 0 {
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
@@ -1566,6 +1612,7 @@ fn main() {
                 monitor: reg_get_string(REG_APP, "Monitor"),
                 widget_hidden: reg_get_dword(HKEY_CURRENT_USER, REG_APP, "WidgetHidden") == Some(1),
                 show_remaining: reg_get_dword(HKEY_CURRENT_USER, REG_APP, "ShowRemaining") == Some(1),
+                auto_compact: reg_get_dword(HKEY_CURRENT_USER, REG_APP, "AutoCompact").map(|v| v != 0).unwrap_or(true),
                 theme: reg_get_dword(HKEY_CURRENT_USER, REG_APP, "Theme").filter(|v| *v <= 2).unwrap_or(0),
                 setup_auto_checked: false,
             })
@@ -1592,8 +1639,21 @@ fn main() {
             DispatchMessageW(&msg);
         }
         CloseHandle(mutex);
-        if let Some(exe) = UPDATE.lock().unwrap().relaunch_exe.take() {
-            let _ = std::process::Command::new(exe).arg("--updated").spawn();
+        if let Some((exe, arg)) = UPDATE.lock().unwrap().relaunch.take() {
+            let _ = std::process::Command::new(exe).arg(arg).spawn();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::should_wait_mutex;
+
+    #[test]
+    fn waits_for_mutex_only_on_updated_or_restarted() {
+        assert!(!should_wait_mutex(&["ai-quota-bar.exe".into()]));
+        assert!(!should_wait_mutex(&["ai-quota-bar.exe".into(), "--setup".into()]));
+        assert!(should_wait_mutex(&["ai-quota-bar.exe".into(), "--updated".into()]));
+        assert!(should_wait_mutex(&["ai-quota-bar.exe".into(), "--restarted".into()]));
     }
 }
